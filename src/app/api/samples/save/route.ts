@@ -27,7 +27,11 @@ export async function GET(request: Request) {
   if (url.searchParams.get("dataset") === "true") {
     await mkdir(samplesRoot, { recursive: true });
     const entries = await readdir(samplesRoot, { withFileTypes: true });
-    const frames: Array<{ label: string; landmarks126: number[] }> = [];
+    const samples: Array<{
+      label: string;
+      mode: "static" | "motion";
+      landmarksSequence: number[][];
+    }> = [];
 
     await Promise.all(
       entries
@@ -43,10 +47,36 @@ export async function GET(request: Request) {
                   const content = await readFile(path.join(folderPath, file), "utf8");
                   const parsed = JSON.parse(content) as {
                     label?: string;
+                    mode?: unknown;
                     landmarks126?: unknown;
+                    landmarksSequence?: unknown;
+                    wristPosition?: unknown;
+                    wristPositions?: unknown;
                   };
+                  if (!parsed.label) return;
                   if (
-                    parsed.label &&
+                    parsed.mode === "motion" &&
+                    Array.isArray(parsed.landmarksSequence) &&
+                    parsed.landmarksSequence.length >= 2 &&
+                    parsed.landmarksSequence.every(
+                      (frame) =>
+                        Array.isArray(frame) &&
+                        (frame.length === 126 ||
+                          frame.length === 129 ||
+                          frame.length === 132) &&
+                        frame.every(
+                          (value) =>
+                            typeof value === "number" &&
+                            Number.isFinite(value),
+                        ),
+                    )
+                  ) {
+                    samples.push({
+                      label: parsed.label,
+                      mode: "motion",
+                      landmarksSequence: parsed.landmarksSequence as number[][],
+                    });
+                  } else if (
                     Array.isArray(parsed.landmarks126) &&
                     parsed.landmarks126.length === 126 &&
                     parsed.landmarks126.every(
@@ -54,9 +84,31 @@ export async function GET(request: Request) {
                         typeof value === "number" && Number.isFinite(value),
                     )
                   ) {
-                    frames.push({
+                    samples.push({
                       label: parsed.label,
-                      landmarks126: parsed.landmarks126 as number[],
+                      mode: "static",
+                      landmarksSequence: [
+                        [
+                          ...(parsed.landmarks126 as number[]),
+                          ...(Array.isArray(parsed.wristPositions) &&
+                          parsed.wristPositions.length === 6 &&
+                          parsed.wristPositions.every(
+                            (value) =>
+                              typeof value === "number" &&
+                              Number.isFinite(value),
+                          )
+                            ? (parsed.wristPositions as number[])
+                            : Array.isArray(parsed.wristPosition) &&
+                                parsed.wristPosition.length === 3 &&
+                                parsed.wristPosition.every(
+                                  (value) =>
+                                    typeof value === "number" &&
+                                    Number.isFinite(value),
+                                )
+                              ? [...(parsed.wristPosition as number[]), 0, 0, 0]
+                              : [0, 0, 0, 0, 0, 0]),
+                        ],
+                      ],
                     });
                   }
                 } catch {
@@ -66,7 +118,7 @@ export async function GET(request: Request) {
           );
         }),
     );
-    return NextResponse.json({ frames });
+    return NextResponse.json({ samples });
   }
   await mkdir(samplesRoot, { recursive: true });
   const entries = await readdir(samplesRoot, { withFileTypes: true });
@@ -90,11 +142,14 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   const body = (await request.json()) as {
-    action?: "create_folder" | "save_sample";
+    action?: "create_folder" | "save_sample" | "save_sequence";
     folderName?: unknown;
     index?: unknown;
     imageBase64?: unknown;
     landmarks126?: unknown;
+    landmarksSequence?: unknown;
+    wristPosition?: unknown;
+    wristPositions?: unknown;
   };
 
   const folderName = safeFolderName(body.folderName);
@@ -124,7 +179,7 @@ export async function POST(request: Request) {
     });
   }
 
-  if (body.action !== "save_sample") {
+  if (body.action !== "save_sample" && body.action !== "save_sequence") {
     return NextResponse.json({ error: "Unknown action." }, { status: 400 });
   }
 
@@ -138,15 +193,35 @@ export async function POST(request: Request) {
     );
   }
 
-  if (
-    !Array.isArray(body.landmarks126) ||
-    body.landmarks126.length !== 126 ||
-    body.landmarks126.some(
-      (value) => typeof value !== "number" || !Number.isFinite(value),
-    )
-  ) {
+  const isMotion = body.action === "save_sequence";
+  const validStaticLandmarks =
+    Array.isArray(body.landmarks126) &&
+    body.landmarks126.length === 126 &&
+    body.landmarks126.every(
+      (value) => typeof value === "number" && Number.isFinite(value),
+    );
+  const validMotionSequence =
+    Array.isArray(body.landmarksSequence) &&
+    body.landmarksSequence.length >= 2 &&
+    body.landmarksSequence.length <= 120 &&
+    body.landmarksSequence.every(
+      (frame) =>
+        Array.isArray(frame) &&
+        (frame.length === 126 ||
+          frame.length === 129 ||
+          frame.length === 132) &&
+        frame.every(
+          (value) => typeof value === "number" && Number.isFinite(value),
+        ),
+    );
+
+  if ((isMotion && !validMotionSequence) || (!isMotion && !validStaticLandmarks)) {
     return NextResponse.json(
-      { error: "Landmarks must be a 126-number array." },
+      {
+        error: isMotion
+          ? "Motion samples must contain 2-120 frames of 126, 129, or 132 finite values."
+          : "Landmarks must be a 126-number array.",
+      },
       { status: 400 },
     );
   }
@@ -191,8 +266,21 @@ export async function POST(request: Request) {
       {
         label: folderName,
         index,
+        mode: isMotion ? "motion" : "static",
         capturedAt: new Date(timestamp).toISOString(),
-        landmarks126: body.landmarks126,
+        ...(isMotion
+          ? { landmarksSequence: body.landmarksSequence }
+          : {
+              landmarks126: body.landmarks126,
+              ...(Array.isArray(body.wristPositions) &&
+              body.wristPositions.length === 6 &&
+              body.wristPositions.every(
+                (value) =>
+                  typeof value === "number" && Number.isFinite(value),
+              )
+                ? { wristPositions: body.wristPositions }
+                : {}),
+            }),
       },
       null,
       2,

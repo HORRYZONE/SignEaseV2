@@ -966,7 +966,7 @@ For the best results:
 
 ---
 
-# Part 17: Stable Letter Output and Motion Letters
+# Part 17: Stable Letter Output and Learned Motion Signs
 
 The live prediction is now connected to a spelling output.
 
@@ -986,22 +986,37 @@ again.
 
 Use the **Space**, **Backspace**, and **Clear** controls to edit the output.
 
-## J and Z use movement
+## Capture a motion sign or phrase
 
-The ASL letters `J` and `Z` are motion signs. A still image cannot fully
-represent them, so the app watches fingertip paths instead:
+Motion is learned from your data. There are no built-in J or Z trajectory rules.
 
-- `J`: tracks the pinky tip moving mostly down, followed by a sideways hook.
-- `Z`: tracks the index fingertip moving across, reversing direction diagonally,
-  then moving across again.
+1. Type a label such as `J`, `Z`, or `thank you`.
+2. Select **Moving sign / phrase**.
+3. Click **Record Motion Sequence** and perform the complete sign during the
+   camera is recording.
+4. Repeat the recording several times for the same label, then collect other
+   labels.
 
-When a matching motion is detected, the letter is added as a completed gesture.
-It does not use the 3-second stationary hold rule because the defining part of
-the sign is the movement itself.
+Each recording lasts 3 seconds. The app samples normalized hand landmarks about
+10 times per second. Each frame
+contains the 126 wrist-centered hand values plus the left and right wrist
+positions in the camera view. Those extra positions let the model learn signs
+that move one or both hands through space, such as a hand moving away from the
+face.
 
-These are initial motion heuristics and may need tuning for camera angle,
-hand orientation, and signing style. Test them with clear, deliberate gestures
-inside the camera frame.
-```
+The complete sequence is saved as one labeled JSON sample. When you train:
 
----
+- Static pose folders are learned from their static samples.
+- A folder with motion recordings is learned from its motion sequences. Older
+  static samples with the same label are not used for that motion class.
+- Motion samples are aligned to the same 30-step, 3-second sequence used by the
+  live camera.
+
+Collect multiple examples of each motion label, varying speed and position.
+For example, record `J` several times, then `Z` several times, and then the
+other labels you want the model to distinguish. Train only after collecting at
+least two labels.
+
+Motion predictions are added to the output after the trained model recognizes
+the sequence consistently for a short confirmation period. Static alphabet
+letters continue to require a confident prediction for 3 seconds.

@@ -8,11 +8,14 @@ import {
 } from "@mediapipe/tasks-vision";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { normalizeHandsForDataset } from "@/lib/sampleStorage";
-import { LandmarkClassifier, type DatasetFrame } from "@/lib/classifier";
-import { detectMotionLetter, type MotionPoint } from "@/lib/motion";
+import {
+  LandmarkClassifier,
+  type DatasetSample,
+} from "@/lib/classifier";
 
 type CameraStatus = "idle" | "requesting" | "active" | "error";
 type TrackerStatus = "loading" | "ready" | "error";
+type CaptureMode = "static" | "motion";
 
 interface HandDebugInfo {
   label: string;
@@ -23,6 +26,7 @@ interface HandDebugInfo {
 interface LivePredictionView {
   label: string;
   confidence: number;
+  motion: boolean;
 }
 
 function getCameraErrorMessage(error: unknown): string {
@@ -44,6 +48,88 @@ function getCameraErrorMessage(error: unknown): string {
   }
 }
 
+function getNormalizedFrame(
+  result: HandLandmarkerResult,
+  facingMode: "user" | "environment",
+): number[] {
+  const handednessByHand = result.handedness.map(
+    (categories) => categories[0]?.categoryName ?? "Unknown",
+  );
+  const landmarksByHand = result.landmarks.map((landmarks) =>
+    landmarks.map((landmark) => [
+      facingMode === "user" ? 1 - landmark.x : landmark.x,
+      landmark.y,
+      landmark.z,
+    ]),
+  );
+  const normalized = normalizeHandsForDataset(
+    landmarksByHand,
+    handednessByHand,
+  );
+  const wristPositions = new Array<number>(6).fill(0);
+  result.landmarks.forEach((landmarks, handIndex) => {
+    const wrist = landmarks[0];
+    if (!wrist) return;
+    const handedness = handednessByHand[handIndex];
+    const offset =
+      handedness === "Right" ? 3 : handedness === "Left" ? 0 : handIndex * 3;
+    wristPositions[offset] =
+      facingMode === "user" ? 1 - wrist.x : wrist.x;
+    wristPositions[offset + 1] = wrist.y;
+    wristPositions[offset + 2] = wrist.z;
+  });
+  return [
+    ...normalized.landmarks126,
+    ...wristPositions,
+  ];
+}
+
+function getHandThumbnail(
+  video: HTMLVideoElement,
+  result: HandLandmarkerResult,
+): string | null {
+  const firstHand = result.landmarks[0];
+  if (!firstHand) return null;
+
+  const width = video.videoWidth || 1280;
+  const height = video.videoHeight || 720;
+  const xs = firstHand.map((landmark) => landmark.x * width);
+  const ys = firstHand.map((landmark) => landmark.y * height);
+  const minX = Math.max(0, Math.min(...xs));
+  const maxX = Math.min(width, Math.max(...xs));
+  const minY = Math.max(0, Math.min(...ys));
+  const maxY = Math.min(height, Math.max(...ys));
+  const padding = Math.max(maxX - minX, maxY - minY) * 0.24;
+  const cropX = Math.max(0, Math.floor(minX - padding));
+  const cropY = Math.max(0, Math.floor(minY - padding));
+  const cropRight = Math.min(width, Math.ceil(maxX + padding));
+  const cropBottom = Math.min(height, Math.ceil(maxY + padding));
+  const snapshot = document.createElement("canvas");
+  snapshot.width = 256;
+  snapshot.height = 256;
+  const context = snapshot.getContext("2d");
+  if (!context) return null;
+  context.drawImage(
+    video,
+    cropX,
+    cropY,
+    Math.max(1, cropRight - cropX),
+    Math.max(1, cropBottom - cropY),
+    0,
+    0,
+    256,
+    256,
+  );
+  return snapshot.toDataURL("image/jpeg", 0.88);
+}
+
+function appendRecognizedLabel(current: string, label: string): string {
+  const text = label.replace(/_/g, " ").trim().toUpperCase();
+  if (!text) return current;
+  if (text.length === 1) return current + text;
+  return `${current}${current && !current.endsWith(" ") ? " " : ""}${text} `;
+}
+
 export default function CameraCanvas() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -57,11 +143,12 @@ export default function CameraCanvas() {
   const latestResultRef = useRef<HandLandmarkerResult | null>(null);
   const classifierRef = useRef<LandmarkClassifier | null>(null);
   const predictionCooldownRef = useRef(0);
-  const motionSamplesRef = useRef<MotionPoint[]>([]);
-  const lastMotionSampleRef = useRef(0);
-  const lastMotionDetectionRef = useRef(0);
+  const sequenceHistoryRef = useRef<number[][]>([]);
+  const lastSequenceSampleRef = useRef(0);
+  const motionEmittedLabelRef = useRef<string | null>(null);
   const stableCandidateRef = useRef<{
     label: string;
+    motion: boolean;
     startedAt: number;
     emitted: boolean;
   } | null>(null);
@@ -77,6 +164,7 @@ export default function CameraCanvas() {
   const [hands, setHands] = useState<HandDebugInfo[]>([]);
   const [labelInput, setLabelInput] = useState("");
   const [activeFolder, setActiveFolder] = useState("");
+  const [captureMode, setCaptureMode] = useState<CaptureMode>("static");
   const [captureCount, setCaptureCount] = useState(25);
   const [captureInterval, setCaptureInterval] = useState(120);
   const [captureProgress, setCaptureProgress] = useState(0);
@@ -92,6 +180,7 @@ export default function CameraCanvas() {
   const [trainingMessage, setTrainingMessage] = useState("");
   const [spelledOutput, setSpelledOutput] = useState("");
   const [pendingLetter, setPendingLetter] = useState("");
+  const [pendingIsMotion, setPendingIsMotion] = useState(false);
   const [stableProgress, setStableProgress] = useState(0);
 
   const clearCanvas = useCallback(() => {
@@ -235,10 +324,12 @@ export default function CameraCanvas() {
 
           const nowForPrediction = performance.now();
           if (result.landmarks.length === 0) {
-            motionSamplesRef.current = [];
+            sequenceHistoryRef.current = [];
             if (nowForPrediction - noHandSinceRef.current > 250) {
               stableCandidateRef.current = null;
+              motionEmittedLabelRef.current = null;
               setPendingLetter("");
+              setPendingIsMotion(false);
               setStableProgress(0);
             }
             if (noHandSinceRef.current === 0) {
@@ -246,110 +337,109 @@ export default function CameraCanvas() {
             }
           } else {
             noHandSinceRef.current = 0;
-            const firstHand = result.landmarks[0];
-            const xs = firstHand.map((landmark) => landmark.x);
-            const ys = firstHand.map((landmark) => landmark.y);
-            const handScale = Math.max(
-              Math.max(...xs) - Math.min(...xs),
-              Math.max(...ys) - Math.min(...ys),
-              1e-4,
-            );
-            const wrist = firstHand[0];
-            const indexTip = firstHand[8];
-            const pinkyTip = firstHand[20];
-            const mirror = facingModeRef.current === "user";
-            const handedness =
-              result.handedness[0]?.[0]?.categoryName ?? "Unknown";
-            if (nowForPrediction - lastMotionSampleRef.current >= 60) {
-              motionSamplesRef.current.push({
-                time: nowForPrediction,
-                handedness,
-                indexX:
-                  ((mirror ? 1 - indexTip.x : indexTip.x) -
-                    (mirror ? 1 - wrist.x : wrist.x)) /
-                  handScale,
-                indexY: (indexTip.y - wrist.y) / handScale,
-                pinkyX:
-                  ((mirror ? 1 - pinkyTip.x : pinkyTip.x) -
-                    (mirror ? 1 - wrist.x : wrist.x)) /
-                  handScale,
-                pinkyY: (pinkyTip.y - wrist.y) / handScale,
-              });
-              lastMotionSampleRef.current = nowForPrediction;
-              motionSamplesRef.current = motionSamplesRef.current.filter(
-                (point) => nowForPrediction - point.time <= 1600,
+            if (nowForPrediction - lastSequenceSampleRef.current >= 100) {
+              sequenceHistoryRef.current.push(
+                getNormalizedFrame(result, facingModeRef.current),
               );
-            }
-
-            const motionLetter = detectMotionLetter(motionSamplesRef.current);
-            if (
-              motionLetter &&
-              nowForPrediction - lastMotionDetectionRef.current > 1600
-            ) {
-              lastMotionDetectionRef.current = nowForPrediction;
-              motionSamplesRef.current = [];
-              stableCandidateRef.current = null;
-              setPendingLetter(`${motionLetter} motion`);
-              setStableProgress(1);
-              setPrediction({ label: motionLetter, confidence: 1 });
-              setSpelledOutput((current) => current + motionLetter);
+              if (sequenceHistoryRef.current.length > 30) {
+                sequenceHistoryRef.current.shift();
+              }
+              lastSequenceSampleRef.current = nowForPrediction;
             }
           }
 
           if (
             classifierRef.current?.isReady &&
-            nowForPrediction - lastMotionDetectionRef.current > 1600 &&
+            sequenceHistoryRef.current.length > 0 &&
             nowForPrediction - predictionCooldownRef.current >= 150
           ) {
             predictionCooldownRef.current = nowForPrediction;
-            const handednessByHand = result.handedness.map(
-              (categories) => categories[0]?.categoryName ?? "Unknown",
+            const livePrediction = classifierRef.current.predict(
+              sequenceHistoryRef.current,
             );
-            const landmarksByHand = result.landmarks.map((landmarks) =>
-              landmarks.map((landmark) => [
-                facingModeRef.current === "user" ? 1 - landmark.x : landmark.x,
-                landmark.y,
-                landmark.z,
-              ]),
-            );
-            const normalized = normalizeHandsForDataset(
-              landmarksByHand,
-              handednessByHand,
-            );
-            const livePrediction =
-              classifierRef.current.predict(normalized.landmarks126);
             if (livePrediction) {
               setPrediction(livePrediction);
-              const label = livePrediction.label.toUpperCase();
-              const isStaticLetter = /^[A-Z]$/.test(label);
-              if (
-                isStaticLetter &&
-                label !== "J" &&
-                label !== "Z" &&
-                livePrediction.confidence >= 0.85
-              ) {
-                if (stableCandidateRef.current?.label !== label) {
-                  stableCandidateRef.current = {
-                    label,
-                    startedAt: nowForPrediction,
-                    emitted: false,
-                  };
-                }
-                const candidate = stableCandidateRef.current;
-                const progress = Math.min(
-                  1,
-                  (nowForPrediction - candidate.startedAt) / 3000,
-                );
-                setPendingLetter(label);
-                setStableProgress(progress);
-                if (progress >= 1 && !candidate.emitted) {
-                  candidate.emitted = true;
-                  setSpelledOutput((current) => current + label);
+              const label = livePrediction.label;
+              if (livePrediction.motion) {
+                if (
+                  sequenceHistoryRef.current.length >= 20 &&
+                  livePrediction.confidence >= 0.85
+                ) {
+                  if (motionEmittedLabelRef.current === label) {
+                    setPendingLetter(label);
+                    setPendingIsMotion(true);
+                    setStableProgress(1);
+                  } else {
+                    let candidate = stableCandidateRef.current;
+                    if (!candidate || candidate.label !== label || !candidate.motion) {
+                      candidate = {
+                        label,
+                        motion: true,
+                        startedAt: nowForPrediction,
+                        emitted: false,
+                      };
+                      stableCandidateRef.current = candidate;
+                    }
+                    const progress = Math.min(
+                      1,
+                      (nowForPrediction - candidate.startedAt) / 600,
+                    );
+                    setPendingLetter(label);
+                    setPendingIsMotion(true);
+                    setStableProgress(progress);
+                    if (progress >= 1 && !candidate.emitted) {
+                      candidate.emitted = true;
+                      motionEmittedLabelRef.current = label;
+                      setSpelledOutput((current) =>
+                        appendRecognizedLabel(current, label),
+                      );
+                    }
+                  }
+                } else {
+                  if (livePrediction.confidence < 0.5) {
+                    motionEmittedLabelRef.current = null;
+                  }
+                  stableCandidateRef.current = null;
+                  setPendingLetter("");
+                  setPendingIsMotion(false);
+                  setStableProgress(0);
                 }
               } else {
-                stableCandidateRef.current = null;
-                setPendingLetter("");
-                setStableProgress(0);
+                motionEmittedLabelRef.current = null;
+                const staticLetter = label.toUpperCase();
+                if (
+                  /^[A-Z]$/.test(staticLetter) &&
+                  livePrediction.confidence >= 0.85
+                ) {
+                  let candidate = stableCandidateRef.current;
+                  if (!candidate || candidate.label !== staticLetter || candidate.motion) {
+                    candidate = {
+                      label: staticLetter,
+                      motion: false,
+                      startedAt: nowForPrediction,
+                      emitted: false,
+                    };
+                    stableCandidateRef.current = candidate;
+                  }
+                  const progress = Math.min(
+                    1,
+                    (nowForPrediction - candidate.startedAt) / 3000,
+                  );
+                  setPendingLetter(staticLetter);
+                  setPendingIsMotion(false);
+                  setStableProgress(progress);
+                  if (progress >= 1 && !candidate.emitted) {
+                    candidate.emitted = true;
+                    setSpelledOutput((current) =>
+                      appendRecognizedLabel(current, staticLetter),
+                    );
+                  }
+                } else {
+                  stableCandidateRef.current = null;
+                  setPendingLetter("");
+                  setPendingIsMotion(false);
+                  setStableProgress(0);
+                }
               }
             }
           }
@@ -530,16 +620,16 @@ export default function CameraCanvas() {
       if (!response.ok) {
         throw new Error("Could not load saved samples.");
       }
-      const data = (await response.json()) as { frames: DatasetFrame[] };
-      if (data.frames.length < 2) {
+      const data = (await response.json()) as { samples: DatasetSample[] };
+      if (data.samples.length < 2) {
         throw new Error("Collect samples from at least two folders first.");
       }
 
       classifierRef.current ??= new LandmarkClassifier();
-      await classifierRef.current.train(data.frames, 40);
+      await classifierRef.current.train(data.samples, 40);
       setTrainingStatus("ready");
       setTrainingMessage(
-        `Trained with ${data.frames.length} samples across ${new Set(data.frames.map((frame) => frame.label)).size} labels.`,
+        `Trained with ${data.samples.length} sequences across ${new Set(data.samples.map((sample) => sample.label)).size} labels.`,
       );
     } catch (error) {
       setTrainingStatus("error");
@@ -592,7 +682,66 @@ export default function CameraCanvas() {
       return;
     }
 
+    if (captureMode === "motion") {
+      const landmarksSequence: number[][] = [];
+      let thumbnail = "";
+      const frameCount = 30;
+
+      for (let frameIndex = 0; frameIndex < frameCount; frameIndex += 1) {
+        const result = latestResultRef.current;
+        const video = videoRef.current;
+        if (result?.landmarks.length && video) {
+          landmarksSequence.push(
+            getNormalizedFrame(result, facingModeRef.current),
+          );
+          thumbnail = getHandThumbnail(video, result) ?? thumbnail;
+        }
+        setCaptureProgress(landmarksSequence.length);
+        if (frameIndex < frameCount - 1) {
+          await new Promise((resolve) => window.setTimeout(resolve, 100));
+        }
+      }
+
+      if (landmarksSequence.length < 10 || !thumbnail) {
+        setCapturing(false);
+        setCaptureMessage(
+          "Not enough hand tracking was captured. Keep your hand visible and try again.",
+        );
+        return;
+      }
+
+      try {
+        const response = await fetch("/api/samples/save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "save_sequence",
+            folderName,
+            index: (sampleCounts[folderName] ?? 0) + 1,
+            imageBase64: thumbnail,
+            landmarksSequence,
+          }),
+        });
+        const data = (await response.json()) as { error?: string };
+        if (!response.ok) {
+          throw new Error(data.error ?? "Could not save this motion sequence.");
+        }
+        setCaptureMessage(
+          `Saved one 3-second motion sequence with ${landmarksSequence.length} tracked frames in "${folderName}".`,
+        );
+      } catch (error) {
+        setCaptureMessage(
+          error instanceof Error ? error.message : "Could not save the sequence.",
+        );
+      }
+
+      setCapturing(false);
+      await refreshSampleCounts();
+      return;
+    }
+
     let savedCount = 0;
+    let saveError = "";
     for (let index = 1; index <= captureCount; index += 1) {
       const video = videoRef.current;
       const result = latestResultRef.current;
@@ -603,57 +752,9 @@ export default function CameraCanvas() {
         continue;
       }
 
-      const width = video.videoWidth || 1280;
-      const height = video.videoHeight || 720;
-      const firstHand = result.landmarks[0];
-      const xs = firstHand.map((landmark) => landmark.x * width);
-      const ys = firstHand.map((landmark) => landmark.y * height);
-      const minX = Math.max(0, Math.min(...xs));
-      const maxX = Math.min(width, Math.max(...xs));
-      const minY = Math.max(0, Math.min(...ys));
-      const maxY = Math.min(height, Math.max(...ys));
-      const handWidth = Math.max(1, maxX - minX);
-      const handHeight = Math.max(1, maxY - minY);
-      const padding = Math.max(handWidth, handHeight) * 0.24;
-      const cropX = Math.max(0, Math.floor(minX - padding));
-      const cropY = Math.max(0, Math.floor(minY - padding));
-      const cropRight = Math.min(width, Math.ceil(maxX + padding));
-      const cropBottom = Math.min(height, Math.ceil(maxY + padding));
-      const cropWidth = Math.max(1, cropRight - cropX);
-      const cropHeight = Math.max(1, cropBottom - cropY);
-
-      const snapshot = document.createElement("canvas");
-      snapshot.width = 256;
-      snapshot.height = 256;
-      const snapshotContext = snapshot.getContext("2d");
-      if (!snapshotContext) break;
-      snapshotContext.drawImage(
-        video,
-        cropX,
-        cropY,
-        cropWidth,
-        cropHeight,
-        0,
-        0,
-        256,
-        256,
-      );
-      const imageBase64 = snapshot.toDataURL("image/jpeg", 0.88);
-
-      const handednessByHand = result.handedness.map(
-        (categories) => categories[0]?.categoryName ?? "Unknown",
-      );
-      const landmarksByHand = result.landmarks.map((landmarks) =>
-        landmarks.map((landmark) => [
-          facingModeRef.current === "user" ? 1 - landmark.x : landmark.x,
-          landmark.y,
-          landmark.z,
-        ]),
-      );
-      const normalized = normalizeHandsForDataset(
-        landmarksByHand,
-        handednessByHand,
-      );
+      const imageBase64 = getHandThumbnail(video, result);
+      if (!imageBase64) continue;
+      const modelFrame = getNormalizedFrame(result, facingModeRef.current);
 
       try {
         const response = await fetch("/api/samples/save", {
@@ -664,14 +765,18 @@ export default function CameraCanvas() {
             folderName,
             index,
             imageBase64,
-            landmarks126: normalized.landmarks126,
+            landmarks126: modelFrame.slice(0, 126),
+            wristPositions: modelFrame.slice(126, 132),
           }),
         });
-        if (response.ok) {
-          savedCount += 1;
+        if (!response.ok) {
+          const data = (await response.json()) as { error?: string };
+          throw new Error(data.error ?? `Sample ${index} failed to save.`);
         }
-      } catch {
-        // Continue the burst even if one write fails.
+        savedCount += 1;
+      } catch (error) {
+        saveError =
+          error instanceof Error ? error.message : `Sample ${index} failed.`;
       }
 
       setCaptureProgress(savedCount);
@@ -685,15 +790,17 @@ export default function CameraCanvas() {
     setCapturing(false);
     setCaptureProgress(savedCount);
     setCaptureMessage(
-      `Captured ${savedCount} of ${captureCount} samples in "${folderName}".`,
+      `Captured ${savedCount} of ${captureCount} samples in "${folderName}".${saveError ? ` Last error: ${saveError}` : ""}`,
     );
     await refreshSampleCounts();
   }, [
     captureCount,
     captureInterval,
     capturing,
+    captureMode,
     labelInput,
     refreshSampleCounts,
+    sampleCounts,
     status,
     trackerStatus,
   ]);
@@ -890,8 +997,8 @@ export default function CameraCanvas() {
               Spelling Output
             </p>
             <p className="mt-1 text-sm text-slate-400">
-              Static signs confirm after 3 seconds. J and Z are detected from
-              their movement.
+              Static signs confirm after 3 seconds. Motion signs are learned
+              from recorded landmark sequences.
             </p>
           </div>
           <div className="flex gap-2">
@@ -936,13 +1043,13 @@ export default function CameraCanvas() {
           <div className="mt-3">
             <div className="mb-1 flex justify-between text-sm text-slate-300">
               <span>
-                {pendingLetter === "J motion" || pendingLetter === "Z motion"
-                  ? `Recognized ${pendingLetter}`
-                  : `Checking ${pendingLetter}`}
+                {pendingIsMotion
+                  ? `Checking motion: ${pendingLetter}`
+                  : `Checking static sign: ${pendingLetter}`}
               </span>
               <span>
-                {pendingLetter.endsWith("motion")
-                  ? "gesture"
+                {pendingIsMotion
+                  ? `${Math.round(stableProgress * 0.6 * 10) / 10} / 0.6 sec`
                   : `${Math.round(stableProgress * 3)} / 3 sec`}
               </span>
             </div>
@@ -963,7 +1070,7 @@ export default function CameraCanvas() {
               Dataset Samples
             </p>
             <h2 className="mt-1 text-xl font-bold text-white">
-              Capturing and Training
+              Capture Poses or Motion
             </h2>
           </div>
           {activeFolder && (
@@ -973,7 +1080,7 @@ export default function CameraCanvas() {
           )}
         </div>
 
-        <div className="mt-4 grid gap-3 sm:grid-cols-[1fr_140px_150px]">
+        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <label className="block">
             <span className="mb-2 block text-sm text-slate-300">
               Text or character
@@ -985,40 +1092,69 @@ export default function CameraCanvas() {
                 if (event.key === "Enter") void captureBurst();
               }}
               maxLength={32}
-              placeholder="Example: A or Hello"
+              placeholder="Example: A, J, or thank you"
               className="h-12 w-full rounded-xl border border-white/15 bg-slate-950 px-4 text-white outline-none placeholder:text-slate-600 focus:border-cyan-400"
             />
           </label>
 
           <label className="block">
-            <span className="mb-2 block text-sm text-slate-300">Burst size</span>
+            <span className="mb-2 block text-sm text-slate-300">
+              Sample type
+            </span>
             <select
-              value={captureCount}
-              onChange={(event) => setCaptureCount(Number(event.target.value))}
-              className="h-12 w-full rounded-xl border border-white/15 bg-slate-950 px-3 text-white outline-none focus:border-cyan-400"
-            >
-              <option value={10}>10 shots</option>
-              <option value={25}>25 shots</option>
-              <option value={50}>50 shots</option>
-              <option value={100}>100 shots</option>
-            </select>
-          </label>
-
-          <label className="block">
-            <span className="mb-2 block text-sm text-slate-300">Interval</span>
-            <select
-              value={captureInterval}
+              value={captureMode}
               onChange={(event) =>
-                setCaptureInterval(Number(event.target.value))
+                setCaptureMode(event.target.value as CaptureMode)
               }
               className="h-12 w-full rounded-xl border border-white/15 bg-slate-950 px-3 text-white outline-none focus:border-cyan-400"
             >
-              <option value={80}>80 ms</option>
-              <option value={120}>120 ms</option>
-              <option value={200}>200 ms</option>
-              <option value={500}>500 ms</option>
+              <option value="static">Static hand pose</option>
+              <option value="motion">Moving sign / phrase</option>
             </select>
           </label>
+
+          {captureMode === "static" ? (
+            <>
+              <label className="block">
+                <span className="mb-2 block text-sm text-slate-300">
+                  Burst size
+                </span>
+                <select
+                  value={captureCount}
+                  onChange={(event) =>
+                    setCaptureCount(Number(event.target.value))
+                  }
+                  className="h-12 w-full rounded-xl border border-white/15 bg-slate-950 px-3 text-white outline-none focus:border-cyan-400"
+                >
+                  <option value={10}>10 shots</option>
+                  <option value={25}>25 shots</option>
+                  <option value={50}>50 shots</option>
+                  <option value={100}>100 shots</option>
+                </select>
+              </label>
+              <label className="block">
+                <span className="mb-2 block text-sm text-slate-300">
+                  Shot interval
+                </span>
+                <select
+                  value={captureInterval}
+                  onChange={(event) =>
+                    setCaptureInterval(Number(event.target.value))
+                  }
+                  className="h-12 w-full rounded-xl border border-white/15 bg-slate-950 px-3 text-white outline-none focus:border-cyan-400"
+                >
+                  <option value={80}>80 ms</option>
+                  <option value={120}>120 ms</option>
+                  <option value={200}>200 ms</option>
+                  <option value={500}>500 ms</option>
+                </select>
+              </label>
+            </>
+          ) : (
+            <div className="flex h-12 items-center rounded-xl border border-white/10 bg-slate-950 px-3 text-sm text-slate-300">
+              3-second recording - complete the gesture while recording
+            </div>
+          )}
         </div>
 
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
@@ -1029,8 +1165,12 @@ export default function CameraCanvas() {
             className="h-12 rounded-xl bg-emerald-400 font-semibold text-slate-950 transition hover:bg-emerald-300 disabled:cursor-wait disabled:opacity-60"
           >
             {capturing
-              ? `Capturing ${captureProgress}/${captureCount}...`
-              : "Capture Multi-Shot"}
+              ? captureMode === "motion"
+                ? `Recording ${captureProgress}/30 frames...`
+                : `Capturing ${captureProgress}/${captureCount}...`
+              : captureMode === "motion"
+                ? "Record Motion Sequence"
+                : "Capture Multi-Shot"}
           </button>
           <button
             type="button"

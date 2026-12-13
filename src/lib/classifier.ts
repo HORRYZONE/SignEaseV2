@@ -1,42 +1,106 @@
 import * as tf from "@tensorflow/tfjs";
 
-export interface DatasetFrame {
+export const CLASSIFIER_SEQUENCE_LENGTH = 30;
+export const CLASSIFIER_FEATURE_COUNT = 132;
+
+export interface DatasetSample {
   label: string;
-  landmarks126: number[];
+  mode: "static" | "motion";
+  landmarksSequence: number[][];
 }
 
 export interface LivePrediction {
   label: string;
   confidence: number;
+  motion: boolean;
+}
+
+function resizeSequence(sequence: number[][]): number[][] {
+  if (sequence.length === 0) {
+    throw new Error("A sample sequence cannot be empty.");
+  }
+  if (
+    sequence.some(
+      (frame) =>
+        frame.length !== 126 &&
+        frame.length !== 129 &&
+        frame.length !== CLASSIFIER_FEATURE_COUNT,
+    )
+  ) {
+    throw new Error("Every sequence frame must contain 126, 129, or 132 values.");
+  }
+  const featureFrames = sequence.map((frame) =>
+    frame.length === CLASSIFIER_FEATURE_COUNT
+      ? frame
+      : [...frame, ...new Array<number>(CLASSIFIER_FEATURE_COUNT - frame.length).fill(0)],
+  );
+  if (featureFrames.length === CLASSIFIER_SEQUENCE_LENGTH) return featureFrames;
+  if (sequence.length === 1) {
+    return Array.from({ length: CLASSIFIER_SEQUENCE_LENGTH }, () => [
+      ...featureFrames[0],
+    ]);
+  }
+
+  return Array.from({ length: CLASSIFIER_SEQUENCE_LENGTH }, (_, index) => {
+    const position =
+      (index * (featureFrames.length - 1)) / (CLASSIFIER_SEQUENCE_LENGTH - 1);
+    const startIndex = Math.floor(position);
+    const endIndex = Math.min(featureFrames.length - 1, startIndex + 1);
+    const blend = position - startIndex;
+    return featureFrames[startIndex].map(
+      (value, featureIndex) =>
+        value * (1 - blend) +
+        featureFrames[endIndex][featureIndex] * blend,
+    );
+  });
 }
 
 export class LandmarkClassifier {
   private model: tf.LayersModel | null = null;
   private labels: string[] = [];
+  private motionLabels = new Set<string>();
 
-  async train(frames: DatasetFrame[], epochs = 40) {
-    if (frames.length < 2) {
-      throw new Error("Collect samples for at least two folders.");
+  async train(samples: DatasetSample[], epochs = 40) {
+    const labels = [...new Set(samples.map((sample) => sample.label))];
+    if (labels.length < 2) {
+      throw new Error("Collect samples from at least two different folders.");
     }
 
-    this.labels = [...new Set(frames.map((frame) => frame.label))];
+    this.motionLabels = new Set(
+      samples
+        .filter((sample) => sample.mode === "motion")
+        .map((sample) => sample.label),
+    );
+    const trainingSamples = samples.filter((sample) =>
+      this.motionLabels.has(sample.label)
+        ? sample.mode === "motion"
+        : sample.mode === "static",
+    );
+    this.labels = [...new Set(trainingSamples.map((sample) => sample.label))];
     if (this.labels.length < 2) {
-      throw new Error("Collect samples for at least two different folders.");
+      throw new Error("Collect samples from at least two different folders.");
     }
 
-    const xs = tf.tensor2d(frames.map((frame) => frame.landmarks126));
+    const flattenedSequences = trainingSamples.map((sample) =>
+      resizeSequence(sample.landmarksSequence).flat(),
+    );
+    const xs = tf.tensor2d(flattenedSequences);
     const ys = tf.tensor2d(
-      frames.map((frame) =>
-        this.labels.map((label) => (label === frame.label ? 1 : 0)),
+      trainingSamples.map((sample) =>
+        this.labels.map((label) => (label === sample.label ? 1 : 0)),
       ),
     );
 
     this.model?.dispose();
     this.model = tf.sequential({
       layers: [
-        tf.layers.dense({ inputShape: [126], units: 128, activation: "relu" }),
-        tf.layers.dropout({ rate: 0.2 }),
-        tf.layers.dense({ units: 64, activation: "relu" }),
+        tf.layers.dense({
+          inputShape: [CLASSIFIER_SEQUENCE_LENGTH * CLASSIFIER_FEATURE_COUNT],
+          units: 256,
+          activation: "relu",
+        }),
+        tf.layers.dropout({ rate: 0.25 }),
+        tf.layers.dense({ units: 128, activation: "relu" }),
         tf.layers.dense({
           units: this.labels.length,
           activation: "softmax",
@@ -50,24 +114,21 @@ export class LandmarkClassifier {
       metrics: ["accuracy"],
     });
 
-    await this.model.fit(xs, ys, {
-      epochs,
-      batchSize: Math.min(32, frames.length),
-      shuffle: true,
-      callbacks: {
-        onEpochEnd: async (epoch, logs) => {
-          if (!logs) return;
-          void epoch;
-        },
-      },
-    });
-    xs.dispose();
-    ys.dispose();
+    try {
+      await this.model.fit(xs, ys, {
+        epochs,
+        batchSize: Math.min(32, trainingSamples.length),
+        shuffle: true,
+      });
+    } finally {
+      xs.dispose();
+      ys.dispose();
+    }
   }
 
-  predict(landmarks126: number[]): LivePrediction | null {
+  predict(sequence: number[][]): LivePrediction | null {
     if (!this.model) return null;
-    const input = tf.tensor2d([landmarks126]);
+    const input = tf.tensor2d([resizeSequence(sequence).flat()]);
     const output = this.model.predict(input) as tf.Tensor;
     const values = output.dataSync();
     let bestIndex = 0;
@@ -76,9 +137,11 @@ export class LandmarkClassifier {
     }
     input.dispose();
     output.dispose();
+    const label = this.labels[bestIndex];
     return {
-      label: this.labels[bestIndex],
+      label,
       confidence: values[bestIndex],
+      motion: this.motionLabels.has(label),
     };
   }
 
