@@ -1,0 +1,586 @@
+# SignEase V2 Development Log
+
+This document explains everything completed in this project so far. It is written like a step-by-step beginner tutorial.
+
+## What SignEase V2 will become
+
+SignEase V2 is a real-time sign language interpreter for desktop and mobile browsers.
+
+The planned project features are:
+
+- Webcam access
+- Hand landmark detection with MediaPipe
+- Alphabet recognition with TensorFlow.js
+- Letter spelling and text-to-speech
+- Mobile and desktop support
+- Local sample image and landmark capture
+- Optional AI sentence polishing
+
+For the first stage, we set up the project and made the camera work.
+
+---
+
+# Part 1: Create the Next.js Project
+
+## 1. Make sure Node.js and npm are installed
+
+Open PowerShell or Command Prompt and run:
+
+```powershell
+node --version
+npm --version
+```
+
+Node.js runs JavaScript outside the browser. npm installs JavaScript packages.
+
+Our project used Node.js `v26.13.0` and npm `11.20.0`.
+
+## 2. Move into the project folder
+
+Our project folder is:
+
+```text
+D:\SignEase-V2
+```
+
+In PowerShell:
+
+```powershell
+Set-Location D:\SignEase-V2
+```
+
+## 3. Create the Next.js demo
+
+We created a temporary lowercase project name because GitHub and npm package names should not contain capital letters:
+
+```powershell
+npx.cmd create-next-app@latest D:\signease-v2-temp --typescript --tailwind --eslint --app --src-dir --import-alias '@/*' --use-npm --yes
+```
+
+This created:
+
+- A Next.js app
+- App Router
+- TypeScript
+- Tailwind CSS
+- ESLint
+- The recommended `src` folder structure
+
+## 4. Copy the template into the final project
+
+After copying the files into `D:\SignEase-V2`, we installed dependencies:
+
+```powershell
+Set-Location D:\SignEase-V2
+npm.cmd install
+```
+
+The `node_modules` folder contains downloaded packages. It is not normally committed to Git.
+
+---
+
+# Part 2: Install SignEase packages
+
+MediaPipe detects hands and returns landmark points.
+
+TensorFlow.js runs and trains the sign classification model in the browser.
+
+Install both packages:
+
+```powershell
+npm.cmd install @mediapipe/tasks-vision @tensorflow/tfjs
+```
+
+We also installed a Next.js-compatible ESLint version:
+
+```powershell
+npm.cmd install --save-dev eslint@^9
+```
+
+---
+
+# Part 3: Understand the important project folders
+
+After setup, the project includes these folders:
+
+```text
+SignEase-V2/
+├── dataset/
+│   └── samples/          # Captured training samples will go here
+├── public/
+│   ├── models/           # MediaPipe model files
+│   └── pretrained/       # TensorFlow.js trained model files
+├── src/
+│   ├── app/
+│   │   ├── layout.tsx    # Shared page layout and metadata
+│   │   ├── page.tsx      # Main page
+│   │   └── globals.css   # Global styles
+│   └── components/
+│       └── CameraCanvas.tsx
+├── package.json          # Project scripts and installed packages
+└── DEV_LOG.md
+```
+
+## Beginner explanation
+
+- `src/app/page.tsx` is the main page.
+- `src/app/layout.tsx` controls common page structure.
+- `src/app/globals.css` contains global styles.
+- `src/components/` holds reusable UI components.
+- `public/` contains files available directly through the website URL.
+- `dataset/samples/` will store future training pictures and landmark data.
+
+---
+
+# Part 4: Customize the project name
+
+We changed the package name in `package.json` from the temporary name to:
+
+```json
+"name": "signease-v2"
+```
+
+We changed the browser title and description in `src/app/layout.tsx`:
+
+```typescript
+export const metadata: Metadata = {
+  title: "SignEase",
+  description: "Real-time browser-based sign language interpreter",
+};
+```
+
+We replaced the standard Next.js demo on `src/app/page.tsx` with a SignEase camera workspace.
+
+---
+
+# Part 5: Add the browser camera
+
+The camera code is in:
+
+```text
+src/components/CameraCanvas.tsx
+```
+
+It is a client component because it uses browser features such as:
+
+- `navigator.mediaDevices`
+- `getUserMedia`
+- HTML `<video>` elements
+- Browser camera tracks
+
+At the top of the file, we use:
+
+```typescript
+"use client";
+```
+
+This tells Next.js to run the component in the browser.
+
+## How browser camera permission works
+
+The camera does not start automatically.
+
+The user first clicks **Enable Camera**. This is important because browsers should only ask for camera permission after a user action.
+
+The button calls:
+
+```typescript
+navigator.mediaDevices.getUserMedia({
+  video: {
+    facingMode: { ideal: "user" },
+    width: { ideal: 1280 },
+    height: { ideal: 720 },
+  },
+  audio: false,
+});
+```
+
+This means:
+
+- `video` enables the camera.
+- `audio: false` disables the microphone.
+- `facingMode: "user"` prefers the front camera.
+- `facingMode: "environment"` prefers the rear camera.
+- `1280 x 720` is a preferred resolution, not a guaranteed one.
+
+## What happens after permission is granted
+
+The browser returns a `MediaStream`.
+
+The stream is assigned to the video element:
+
+```typescript
+videoRef.current.srcObject = stream;
+await videoRef.current.play();
+```
+
+The camera preview then appears on the page.
+
+## Stop camera
+
+The Stop Camera button stops each camera track:
+
+```typescript
+stream.getTracks().forEach((track) => track.stop());
+```
+
+Stopping tracks is important because it turns off the camera and releases it for other apps.
+
+## Flip camera
+
+The Flip Camera button changes the preferred camera:
+
+```text
+"user" -> "environment"
+"environment" -> "user"
+```
+
+It stops the old stream and starts a new one with the selected camera.
+
+## Camera cleanup
+
+The component also stops the camera when the page is closed or unmounted:
+
+```typescript
+useEffect(() => {
+  return () => {
+    streamRef.current?.getTracks().forEach((track) => track.stop());
+  };
+}, []);
+```
+
+---
+
+# Part 6: Camera permission troubleshooting
+
+## Camera is unavailable
+
+The app checks:
+
+```typescript
+navigator.mediaDevices?.getUserMedia
+```
+
+If it is missing, the app tells the user to use Chrome or Safari through:
+
+- `http://localhost:3000`, or
+- A secure `https://` website
+
+Camera access generally does not work reliably on a normal HTTP network address.
+
+## Permission denied
+
+If the browser says camera permission was denied:
+
+1. Click the camera or lock icon beside the website address.
+2. Allow camera access.
+3. Reload the page.
+4. Click **Enable Camera** again.
+
+## No camera found
+
+Make sure:
+
+- A webcam is connected.
+- The webcam is not disabled in Windows settings.
+- Your browser is allowed to use it.
+
+## Camera in use
+
+Close camera applications such as:
+
+- Windows Camera
+- Zoom
+- Microsoft Teams
+- OBS
+- Another browser tab using the camera
+
+Then try again.
+
+---
+
+# Part 7: Run the app
+
+In PowerShell:
+
+```powershell
+Set-Location D:\SignEase-V2
+npm.cmd run dev
+```
+
+Open:
+
+```text
+http://localhost:3000
+```
+
+Then:
+
+1. Open the SignEase page.
+2. Click **Enable Camera**.
+3. Approve the browser camera permission.
+4. Confirm that the live preview appears.
+5. Click **Flip Camera** to switch cameras when available.
+6. Click **Stop Camera** to turn the camera off.
+
+---
+
+# Part 8: Test the project
+
+Linting checks code quality:
+
+```powershell
+npm.cmd run lint
+```
+
+A production build checks that Next.js can compile everything:
+
+```powershell
+npm.cmd run build
+```
+
+The SignEase camera implementation successfully passed:
+
+- `npm run lint`
+- `npm run build`
+- A HTTP `200` page response on `localhost:3000`
+
+---
+
+# Part 9: Put the project on GitHub
+
+Our GitHub repository is:
+
+```text
+https://github.com/HORRYZONE/SignEaseV2
+```
+
+## 1. Confirm GitHub login
+
+```powershell
+gh auth status
+```
+
+This showed that the `HORRYZONE` GitHub account was logged in.
+
+## 2. Allow Git to use the Windows project folder
+
+Because Windows does not record normal ownership information for this folder, Git needed a safe-directory setting:
+
+```powershell
+git config --global --add safe.directory D:/SignEase-V2
+```
+
+## 3. Initialize Git
+
+```powershell
+Set-Location D:\SignEase-V2
+git init -b main
+```
+
+This initializes Git and creates the `main` branch.
+
+## 4. Connect GitHub
+
+```powershell
+git remote add origin https://github.com/HORRYZONE/SignEaseV2.git
+```
+
+The remote name `origin` represents the GitHub repository.
+
+## 5. Add all project files
+
+```powershell
+git add -A
+```
+
+This stages all files for the first commit.
+
+## 6. Commit the initial project
+
+```powershell
+git commit -m "Initial SignEase V2 Next.js setup"
+```
+
+The initial commit was:
+
+```text
+2964c72
+```
+
+## 7. Push to GitHub
+
+```powershell
+git push -u origin main
+```
+
+The `-u` option remembers the link between local `main` and GitHub `main`.
+
+---
+
+# Part 10: Commit and publish the camera feature
+
+After adding the camera implementation, we checked the changed files:
+
+```powershell
+git status --short
+git diff --stat
+```
+
+We added the camera files:
+
+```powershell
+git add src/app/page.tsx src/components/CameraCanvas.tsx
+```
+
+We committed them:
+
+```powershell
+git commit -m "Add browser camera preview with permission handling"
+```
+
+We pushed the commit:
+
+```powershell
+git push
+```
+
+The camera commit was:
+
+```text
+ede0966
+```
+
+---
+
+# Part 11: Daily Git workflow
+
+Use this workflow after future changes:
+
+## See what changed
+
+```powershell
+git status
+```
+
+## See detailed modifications
+
+```powershell
+git diff
+```
+
+## Stage changes
+
+```powershell
+git add -A
+```
+
+Or stage only specific files:
+
+```powershell
+git add src/app/page.tsx src/components/CameraCanvas.tsx
+```
+
+## Commit changes
+
+```powershell
+git commit -m "Describe what you changed"
+```
+
+## Push changes to GitHub
+
+```powershell
+git push
+```
+
+---
+
+# Part 12: Common beginner commands
+
+Start development:
+
+```powershell
+npm.cmd run dev
+```
+
+Stop the development server:
+
+Press `Ctrl+C` in the terminal.
+
+Check lint:
+
+```powershell
+npm.cmd run lint
+```
+
+Create a production build:
+
+```powershell
+npm.cmd run build
+```
+
+Install a package:
+
+```powershell
+npm.cmd install package-name
+```
+
+Install a development-only package:
+
+```powershell
+npm.cmd install --save-dev package-name
+```
+
+---
+
+# Part 13: Current implementation status
+
+Completed:
+
+- Next.js App Router setup
+- TypeScript setup
+- Tailwind CSS setup
+- ESLint setup
+- MediaPipe package installed
+- TensorFlow.js package installed
+- SignEase project folders created
+- Browser camera permission flow
+- Live camera preview
+- Stop camera control
+- Flip camera control
+- Camera error handling
+- GitHub repository created
+- Initial project pushed
+- Camera feature pushed
+
+Not implemented yet:
+
+- MediaPipe hand landmark detection
+- 21-point hand skeleton drawing
+- Landmark coordinate normalization
+- TensorFlow.js classifier
+- Alphabet stabilization
+- Multi-snap dataset capture
+- Letter spelling
+- Text-to-speech
+- Optional AI sentence polishing
+
+---
+
+# Recommended next development step
+
+The next planned implementation step is to add MediaPipe hand landmark detection.
+
+The implementation order from the software design document is:
+
+1. Shared sign types
+2. Landmark normalization
+3. Letter stabilization
+4. MediaPipe HandLandmarker
+5. Sample storage
+6. TensorFlow.js classifier
+7. Camera skeleton display
+8. Telemetry
+9. Caption and speech controls
+10. Multi-snap interface
+11. Optional polish API and main workspace
