@@ -869,6 +869,100 @@ List existing sample counts:
 Invoke-RestMethod `
   -Uri "http://localhost:3000/api/samples/save" `
   -Method Get
+
+---
+
+# Part 16: Camera Selection, Hand Cropping, and Live Training
+
+This stage improves the data collection and recognition workflow.
+
+## Choose a specific camera
+
+After the camera permission is granted, the app uses `enumerateDevices()` to list all video inputs.
+
+The camera selector appears beside the camera controls. Selecting a camera stops the current stream and starts the selected `deviceId`.
+
+Examples of devices are:
+
+- Integrated webcam
+- External USB webcam
+- Rear phone camera
+- Virtual camera
+
+## Capture crops only the hand
+
+Multi-shot capture now uses the 21 hand landmarks to calculate a minimum and maximum hand bounding box.
+
+The crop:
+
+1. Finds the minimum and maximum landmark X and Y coordinates.
+2. Adds 24% padding around the hand.
+3. Limits the crop to the video frame.
+4. Resizes the crop to `256 x 256`.
+5. Saves the crop as a JPEG.
+
+This removes most background and makes the saved sample more consistent.
+
+## One capture button
+
+There is no separate create-folder button.
+
+Clicking **Capture Multi-Shot** automatically:
+
+1. Reads the text or character from the input.
+2. Creates the folder if it does not exist.
+3. Uses the existing folder if it already exists.
+4. Starts the selected burst size and interval.
+5. Saves only frames where a hand is detected.
+
+For example, typing `A` again adds more samples to:
+
+```text
+dataset/samples/A/
+```
+
+instead of replacing it or creating a second folder.
+
+## Train from saved samples
+
+After collecting samples from at least two folders, click:
+
+```text
+Train & Enable Live Prediction
+```
+
+The app loads all saved `.json` landmark records through:
+
+```text
+/api/samples/save?dataset=true
+```
+
+It trains a TensorFlow.js MLP classifier with:
+
+- `126` input values
+- `128` ReLU neurons
+- `20%` dropout
+- `64` ReLU neurons
+- One softmax output for each collected label
+
+## Live prediction
+
+After training, the camera analyzes the current 126 normalized landmark values approximately every 150 milliseconds.
+
+The tracker HUD shows:
+
+- Predicted label
+- Confidence percentage
+- FPS
+- Detected hands
+- Left/right handedness
+
+For the best results:
+
+- Capture at least 25 to 50 samples per label.
+- Vary hand angle, distance, and tilt.
+- Keep similar signs in separate folders.
+- Use at least two different labels before training.
 ```
 
 ---

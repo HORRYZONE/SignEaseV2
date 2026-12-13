@@ -8,6 +8,7 @@ import {
 } from "@mediapipe/tasks-vision";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { normalizeHandsForDataset } from "@/lib/sampleStorage";
+import { LandmarkClassifier, type DatasetFrame } from "@/lib/classifier";
 
 type CameraStatus = "idle" | "requesting" | "active" | "error";
 type TrackerStatus = "loading" | "ready" | "error";
@@ -16,6 +17,11 @@ interface HandDebugInfo {
   label: string;
   confidence: number;
   landmarks: number;
+}
+
+interface LivePredictionView {
+  label: string;
+  confidence: number;
 }
 
 function getCameraErrorMessage(error: unknown): string {
@@ -48,6 +54,8 @@ export default function CameraCanvas() {
   const frameCountRef = useRef(0);
   const fpsStartRef = useRef(0);
   const latestResultRef = useRef<HandLandmarkerResult | null>(null);
+  const classifierRef = useRef<LandmarkClassifier | null>(null);
+  const predictionCooldownRef = useRef(0);
 
   const [status, setStatus] = useState<CameraStatus>("idle");
   const [trackerStatus, setTrackerStatus] =
@@ -65,6 +73,13 @@ export default function CameraCanvas() {
   const [capturing, setCapturing] = useState(false);
   const [captureMessage, setCaptureMessage] = useState("");
   const [sampleCounts, setSampleCounts] = useState<Record<string, number>>({});
+  const [cameraDevices, setCameraDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedCameraId, setSelectedCameraId] = useState("");
+  const [prediction, setPrediction] = useState<LivePredictionView | null>(null);
+  const [trainingStatus, setTrainingStatus] = useState<
+    "idle" | "training" | "ready" | "error"
+  >("idle");
+  const [trainingMessage, setTrainingMessage] = useState("");
 
   const clearCanvas = useCallback(() => {
     const canvas = canvasRef.current;
@@ -90,6 +105,7 @@ export default function CameraCanvas() {
     clearCanvas();
     setHands([]);
     setFps(0);
+    setPrediction(null);
     setStatus("idle");
     setErrorMessage("");
   }, [clearCanvas]);
@@ -204,6 +220,33 @@ export default function CameraCanvas() {
           );
           drawTrackedHands(result);
 
+          const nowForPrediction = performance.now();
+          if (
+            classifierRef.current?.isReady &&
+            nowForPrediction - predictionCooldownRef.current >= 150
+          ) {
+            predictionCooldownRef.current = nowForPrediction;
+            const handednessByHand = result.handedness.map(
+              (categories) => categories[0]?.categoryName ?? "Unknown",
+            );
+            const landmarksByHand = result.landmarks.map((landmarks) =>
+              landmarks.map((landmark) => [
+                facingModeRef.current === "user" ? 1 - landmark.x : landmark.x,
+                landmark.y,
+                landmark.z,
+              ]),
+            );
+            const normalized = normalizeHandsForDataset(
+              landmarksByHand,
+              handednessByHand,
+            );
+            const livePrediction =
+              classifierRef.current.predict(normalized.landmarks126);
+            if (livePrediction) {
+              setPrediction(livePrediction);
+            }
+          }
+
           frameCountRef.current += 1;
           const now = performance.now();
           if (fpsStartRef.current === 0) {
@@ -290,7 +333,10 @@ export default function CameraCanvas() {
   }, [startTracking]);
 
   const startCamera = useCallback(
-    async (nextFacingMode = facingMode) => {
+    async (
+      nextFacingMode = facingMode,
+      nextDeviceId = selectedCameraId,
+    ) => {
       if (!navigator.mediaDevices?.getUserMedia) {
         setStatus("error");
         setErrorMessage(
@@ -308,7 +354,12 @@ export default function CameraCanvas() {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
-            facingMode: { ideal: nextFacingMode },
+            deviceId: nextDeviceId
+              ? { exact: nextDeviceId }
+              : undefined,
+            facingMode: nextDeviceId
+              ? undefined
+              : { ideal: nextFacingMode },
             width: { ideal: 1280 },
             height: { ideal: 720 },
           },
@@ -325,6 +376,11 @@ export default function CameraCanvas() {
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
         }
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        setCameraDevices(devices.filter((device) => device.kind === "videoinput"));
+        const activeDeviceId =
+          stream.getVideoTracks()[0]?.getSettings().deviceId ?? "";
+        if (activeDeviceId) setSelectedCameraId(activeDeviceId);
         setStatus("active");
         await initializeTracker();
       } catch (error) {
@@ -333,7 +389,7 @@ export default function CameraCanvas() {
         setErrorMessage(getCameraErrorMessage(error));
       }
     },
-    [facingMode, initializeTracker],
+    [facingMode, initializeTracker, selectedCameraId],
   );
 
   const flipCamera = useCallback(async () => {
@@ -341,7 +397,8 @@ export default function CameraCanvas() {
       facingMode === "user" ? "environment" : "user";
     facingModeRef.current = nextFacingMode;
     setFacingMode(nextFacingMode);
-    await startCamera(nextFacingMode);
+    setSelectedCameraId("");
+    await startCamera(nextFacingMode, "");
   }, [facingMode, startCamera]);
 
   const refreshSampleCounts = useCallback(async () => {
@@ -357,45 +414,38 @@ export default function CameraCanvas() {
     }
   }, []);
 
-  const createSampleFolder = useCallback(async () => {
+  const trainFromSamples = useCallback(async () => {
+    setTrainingStatus("training");
+    setTrainingMessage("Loading saved landmarks...");
+
+    try {
+      const response = await fetch("/api/samples/save?dataset=true");
+      if (!response.ok) {
+        throw new Error("Could not load saved samples.");
+      }
+      const data = (await response.json()) as { frames: DatasetFrame[] };
+      if (data.frames.length < 2) {
+        throw new Error("Collect samples from at least two folders first.");
+      }
+
+      classifierRef.current ??= new LandmarkClassifier();
+      await classifierRef.current.train(data.frames, 40);
+      setTrainingStatus("ready");
+      setTrainingMessage(
+        `Trained with ${data.frames.length} samples across ${new Set(data.frames.map((frame) => frame.label)).size} labels.`,
+      );
+    } catch (error) {
+      setTrainingStatus("error");
+      setTrainingMessage(
+        error instanceof Error ? error.message : "Training failed.",
+      );
+    }
+  }, []);
+
+  const captureBurst = useCallback(async () => {
     const trimmedLabel = labelInput.trim();
     if (!trimmedLabel) {
       setCaptureMessage("Enter text or a character first.");
-      return;
-    }
-
-    setCaptureMessage("");
-    try {
-      const response = await fetch("/api/samples/save", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "create_folder",
-          folderName: trimmedLabel,
-        }),
-      });
-      const data = (await response.json()) as {
-        folderName?: string;
-        folderPath?: string;
-        error?: string;
-      };
-      if (!response.ok) {
-        setCaptureMessage(data.error ?? "Could not create the folder.");
-        return;
-      }
-      setActiveFolder(data.folderName ?? trimmedLabel);
-      setCaptureMessage(
-        `Ready to capture samples for "${data.folderName}".`,
-      );
-      await refreshSampleCounts();
-    } catch {
-      setCaptureMessage("Could not contact the sample storage server.");
-    }
-  }, [labelInput, refreshSampleCounts]);
-
-  const captureBurst = useCallback(async () => {
-    if (!activeFolder) {
-      setCaptureMessage("Create a sample folder first.");
       return;
     }
     if (status !== "active" || trackerStatus !== "ready") {
@@ -407,6 +457,33 @@ export default function CameraCanvas() {
     setCapturing(true);
     setCaptureProgress(0);
     setCaptureMessage("");
+
+    let folderName = trimmedLabel;
+    try {
+      const folderResponse = await fetch("/api/samples/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "create_folder",
+          folderName: trimmedLabel,
+        }),
+      });
+      const folderData = (await folderResponse.json()) as {
+        folderName?: string;
+        error?: string;
+      };
+      if (!folderResponse.ok) {
+        setCapturing(false);
+        setCaptureMessage(folderData.error ?? "Could not create the folder.");
+        return;
+      }
+      folderName = folderData.folderName ?? trimmedLabel;
+      setActiveFolder(folderName);
+    } catch {
+      setCapturing(false);
+      setCaptureMessage("Could not contact the sample storage server.");
+      return;
+    }
 
     let savedCount = 0;
     for (let index = 1; index <= captureCount; index += 1) {
@@ -421,17 +498,39 @@ export default function CameraCanvas() {
 
       const width = video.videoWidth || 1280;
       const height = video.videoHeight || 720;
+      const firstHand = result.landmarks[0];
+      const xs = firstHand.map((landmark) => landmark.x * width);
+      const ys = firstHand.map((landmark) => landmark.y * height);
+      const minX = Math.max(0, Math.min(...xs));
+      const maxX = Math.min(width, Math.max(...xs));
+      const minY = Math.max(0, Math.min(...ys));
+      const maxY = Math.min(height, Math.max(...ys));
+      const handWidth = Math.max(1, maxX - minX);
+      const handHeight = Math.max(1, maxY - minY);
+      const padding = Math.max(handWidth, handHeight) * 0.24;
+      const cropX = Math.max(0, Math.floor(minX - padding));
+      const cropY = Math.max(0, Math.floor(minY - padding));
+      const cropRight = Math.min(width, Math.ceil(maxX + padding));
+      const cropBottom = Math.min(height, Math.ceil(maxY + padding));
+      const cropWidth = Math.max(1, cropRight - cropX);
+      const cropHeight = Math.max(1, cropBottom - cropY);
+
       const snapshot = document.createElement("canvas");
-      snapshot.width = width;
-      snapshot.height = height;
+      snapshot.width = 256;
+      snapshot.height = 256;
       const snapshotContext = snapshot.getContext("2d");
       if (!snapshotContext) break;
-
-      if (facingModeRef.current === "user") {
-        snapshotContext.translate(width, 0);
-        snapshotContext.scale(-1, 1);
-      }
-      snapshotContext.drawImage(video, 0, 0, width, height);
+      snapshotContext.drawImage(
+        video,
+        cropX,
+        cropY,
+        cropWidth,
+        cropHeight,
+        0,
+        0,
+        256,
+        256,
+      );
       const imageBase64 = snapshot.toDataURL("image/jpeg", 0.88);
 
       const handednessByHand = result.handedness.map(
@@ -455,7 +554,7 @@ export default function CameraCanvas() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             action: "save_sample",
-            folderName: activeFolder,
+            folderName,
             index,
             imageBase64,
             landmarks126: normalized.landmarks126,
@@ -479,14 +578,14 @@ export default function CameraCanvas() {
     setCapturing(false);
     setCaptureProgress(savedCount);
     setCaptureMessage(
-      `Captured ${savedCount} of ${captureCount} samples in "${activeFolder}".`,
+      `Captured ${savedCount} of ${captureCount} samples in "${folderName}".`,
     );
     await refreshSampleCounts();
   }, [
-    activeFolder,
     captureCount,
     captureInterval,
     capturing,
+    labelInput,
     refreshSampleCounts,
     status,
     trackerStatus,
@@ -507,6 +606,7 @@ export default function CameraCanvas() {
       }
       streamRef.current?.getTracks().forEach((track) => track.stop());
       landmarkerRef.current?.close();
+      classifierRef.current?.dispose();
     };
   }, []);
 
@@ -572,11 +672,17 @@ export default function CameraCanvas() {
             <div className="absolute left-3 top-3 rounded-xl border border-emerald-400/20 bg-slate-950/80 px-3 py-2 text-xs backdrop-blur">
               <p className="font-semibold text-emerald-300">TRACKING LIVE</p>
               <p className="mt-1 text-slate-300">{fps} FPS</p>
+              {prediction && (
+                <p className="mt-2 text-lg font-bold text-white">
+                  {prediction.label} ·{" "}
+                  {Math.round(prediction.confidence * 100)}%
+                </p>
+              )}
             </div>
           )}
         </div>
 
-        <div className="grid gap-3 border-t border-white/10 p-4 md:grid-cols-[1fr_auto]">
+        <div className="grid gap-3 border-t border-white/10 p-4 md:grid-cols-[1fr_220px_auto]">
           {status === "active" ? (
             <button
               type="button"
@@ -596,6 +702,27 @@ export default function CameraCanvas() {
                 ? "Requesting Permission..."
                 : "Enable Camera"}
             </button>
+          )}
+
+          {status === "active" && cameraDevices.length > 0 && (
+            <label className="flex min-h-12 items-center rounded-xl border border-white/15 px-3">
+              <span className="sr-only">Choose camera</span>
+              <select
+                value={selectedCameraId}
+                onChange={(event) => {
+                  const deviceId = event.target.value;
+                  setSelectedCameraId(deviceId);
+                  void startCamera(facingMode, deviceId);
+                }}
+                className="w-full bg-slate-950 text-sm text-white outline-none"
+              >
+                {cameraDevices.map((device, index) => (
+                  <option key={device.deviceId} value={device.deviceId}>
+                    {device.label || `Camera ${index + 1}`}
+                  </option>
+                ))}
+              </select>
+            </label>
           )}
 
           {status === "active" && (
@@ -653,7 +780,7 @@ export default function CameraCanvas() {
               Dataset Samples
             </p>
             <h2 className="mt-1 text-xl font-bold text-white">
-              Create Folder and Capture
+              Capturing and Training
             </h2>
           </div>
           {activeFolder && (
@@ -672,7 +799,7 @@ export default function CameraCanvas() {
               value={labelInput}
               onChange={(event) => setLabelInput(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter") void createSampleFolder();
+                if (event.key === "Enter") void captureBurst();
               }}
               maxLength={32}
               placeholder="Example: A or Hello"
@@ -714,13 +841,6 @@ export default function CameraCanvas() {
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
           <button
             type="button"
-            onClick={() => void createSampleFolder()}
-            className="h-12 rounded-xl border border-cyan-400/30 bg-cyan-400/10 font-semibold text-cyan-200 transition hover:bg-cyan-400/20"
-          >
-            Create / Open Folder
-          </button>
-          <button
-            type="button"
             onClick={() => void captureBurst()}
             disabled={capturing}
             className="h-12 rounded-xl bg-emerald-400 font-semibold text-slate-950 transition hover:bg-emerald-300 disabled:cursor-wait disabled:opacity-60"
@@ -728,6 +848,16 @@ export default function CameraCanvas() {
             {capturing
               ? `Capturing ${captureProgress}/${captureCount}...`
               : "Capture Multi-Shot"}
+          </button>
+          <button
+            type="button"
+            onClick={() => void trainFromSamples()}
+            disabled={trainingStatus === "training"}
+            className="h-12 rounded-xl border border-violet-400/30 bg-violet-400/10 font-semibold text-violet-200 transition hover:bg-violet-400/20 disabled:cursor-wait disabled:opacity-60"
+          >
+            {trainingStatus === "training"
+              ? "Training..."
+              : "Train & Enable Live Prediction"}
           </button>
         </div>
 
@@ -737,6 +867,21 @@ export default function CameraCanvas() {
             role="status"
           >
             {captureMessage}
+          </p>
+        )}
+
+        {trainingMessage && (
+          <p
+            className={`mt-3 rounded-xl border px-4 py-3 text-sm ${
+              trainingStatus === "error"
+                ? "border-red-400/30 bg-red-400/10 text-red-200"
+                : trainingStatus === "ready"
+                  ? "border-emerald-400/30 bg-emerald-400/10 text-emerald-200"
+                  : "border-violet-400/30 bg-violet-400/10 text-violet-200"
+            }`}
+            role="status"
+          >
+            {trainingMessage}
           </p>
         )}
 

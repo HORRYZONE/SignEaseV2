@@ -1,4 +1,4 @@
-import { mkdir, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { NextResponse } from "next/server";
 
@@ -22,7 +22,52 @@ function resolveSampleFolder(folderName: string): string {
   return resolvedFolder;
 }
 
-export async function GET() {
+export async function GET(request: Request) {
+  const url = new URL(request.url);
+  if (url.searchParams.get("dataset") === "true") {
+    await mkdir(samplesRoot, { recursive: true });
+    const entries = await readdir(samplesRoot, { withFileTypes: true });
+    const frames: Array<{ label: string; landmarks126: number[] }> = [];
+
+    await Promise.all(
+      entries
+        .filter((entry) => entry.isDirectory())
+        .map(async (entry) => {
+          const folderPath = path.join(samplesRoot, entry.name);
+          const files = await readdir(folderPath);
+          await Promise.all(
+            files
+              .filter((file) => file.toLowerCase().endsWith(".json"))
+              .map(async (file) => {
+                try {
+                  const content = await readFile(path.join(folderPath, file), "utf8");
+                  const parsed = JSON.parse(content) as {
+                    label?: string;
+                    landmarks126?: unknown;
+                  };
+                  if (
+                    parsed.label &&
+                    Array.isArray(parsed.landmarks126) &&
+                    parsed.landmarks126.length === 126 &&
+                    parsed.landmarks126.every(
+                      (value) =>
+                        typeof value === "number" && Number.isFinite(value),
+                    )
+                  ) {
+                    frames.push({
+                      label: parsed.label,
+                      landmarks126: parsed.landmarks126 as number[],
+                    });
+                  }
+                } catch {
+                  // Ignore malformed or partially written landmark JSON.
+                }
+              }),
+          );
+        }),
+    );
+    return NextResponse.json({ frames });
+  }
   await mkdir(samplesRoot, { recursive: true });
   const entries = await readdir(samplesRoot, { withFileTypes: true });
   const counts: Record<string, number> = {};
@@ -33,9 +78,10 @@ export async function GET() {
       .map(async (entry) => {
         const folderPath = path.join(samplesRoot, entry.name);
         const files = await readdir(folderPath);
-        counts[entry.name] = files.filter(
-          (file) => file.toLowerCase().endsWith(".png"),
-        ).length;
+        counts[entry.name] = files.filter((file) => {
+          const lower = file.toLowerCase();
+          return lower.endsWith(".png") || lower.endsWith(".jpg");
+        }).length;
       }),
   );
 
