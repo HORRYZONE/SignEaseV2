@@ -8,7 +8,7 @@ export default function Home() {
           SignEase V2
         </p>
         <h1 className="mt-2 text-3xl font-bold tracking-tight sm:text-4xl">
-          Live Hand Tracking
+          Live Hand Tracking & Dataset Capture
         </h1>
       </header>
       <CameraCanvas />

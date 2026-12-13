@@ -748,3 +748,127 @@ Try:
 - Keeping the palm and fingers visible
 
 ---
+
+# Part 15: Create Dataset Sample Folders and Multi-Shot Captures
+
+The next feature lets a developer collect labeled training data while the live hand tracker is visible.
+
+## Where samples are stored
+
+Samples are saved under:
+
+```text
+dataset/samples/<LABEL>/
+```
+
+For example, entering `A` creates:
+
+```text
+dataset/samples/A/
+```
+
+## Safe folder names
+
+The browser and API allow:
+
+- Letters
+- Numbers
+- Spaces
+- Dots
+- Underscores
+- Hyphens
+
+Spaces become underscores. The API blocks names such as `..` and path-traversal values.
+
+## Create a folder
+
+1. Enter text or a character in **Text or character**.
+2. Click **Create / Open Folder**.
+3. The local API creates the matching directory.
+4. The active folder name appears above the controls.
+
+The request is handled by:
+
+```text
+src/app/api/samples/save/route.ts
+```
+
+The route is local to the Next.js server and stores files directly on the development machine.
+
+## Capture a burst
+
+After the camera and tracker are active:
+
+1. Choose a burst size: `10`, `25`, `50`, or `100`.
+2. Choose an interval: `80`, `120`, `200`, or `500` milliseconds.
+3. Click **Capture Multi-Shot**.
+4. Hold the hand sign while the burst runs.
+
+Each captured frame saves:
+
+- A mirrored or raw `.jpg` camera image
+- A JSON file containing the 126 normalized landmark values
+- The capture label
+- The capture index
+- The capture timestamp
+
+Images use names such as:
+
+```text
+A_1700000000000_0001.jpg
+```
+
+Landmark JSON uses the matching base name:
+
+```text
+A_1700000000000_0001.json
+```
+
+## The 126 landmark values
+
+The data format is:
+
+```text
+0-62:   Left hand, 21 points x 3 coordinates
+63-125: Right hand, 21 points x 3 coordinates
+```
+
+Each hand landmark is first:
+
+1. Shifted so the wrist is `(0, 0, 0)`.
+2. Divided by its maximum 3D distance.
+3. Packed into three floats per landmark.
+
+Undetected hand slots remain zero-filled.
+
+## Frames without hands
+
+The burst skips frames that do not contain at least one detected hand.
+The progress count represents successfully saved sample files.
+
+## Test the storage API
+
+Create a test folder:
+
+```powershell
+$body = @{
+  action = "create_folder"
+  folderName = "TEST_A"
+} | ConvertTo-Json
+
+Invoke-RestMethod `
+  -Uri "http://localhost:3000/api/samples/save" `
+  -Method Post `
+  -ContentType "application/json" `
+  -Body $body
+```
+
+List existing sample counts:
+
+```powershell
+Invoke-RestMethod `
+  -Uri "http://localhost:3000/api/samples/save" `
+  -Method Get
+```
+
+---

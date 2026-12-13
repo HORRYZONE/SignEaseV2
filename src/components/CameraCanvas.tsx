@@ -7,6 +7,7 @@ import {
   type NormalizedLandmark,
 } from "@mediapipe/tasks-vision";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { normalizeHandsForDataset } from "@/lib/sampleStorage";
 
 type CameraStatus = "idle" | "requesting" | "active" | "error";
 type TrackerStatus = "loading" | "ready" | "error";
@@ -46,6 +47,7 @@ export default function CameraCanvas() {
   const facingModeRef = useRef<"user" | "environment">("user");
   const frameCountRef = useRef(0);
   const fpsStartRef = useRef(0);
+  const latestResultRef = useRef<HandLandmarkerResult | null>(null);
 
   const [status, setStatus] = useState<CameraStatus>("idle");
   const [trackerStatus, setTrackerStatus] =
@@ -55,6 +57,14 @@ export default function CameraCanvas() {
   const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
   const [fps, setFps] = useState(0);
   const [hands, setHands] = useState<HandDebugInfo[]>([]);
+  const [labelInput, setLabelInput] = useState("");
+  const [activeFolder, setActiveFolder] = useState("");
+  const [captureCount, setCaptureCount] = useState(25);
+  const [captureInterval, setCaptureInterval] = useState(120);
+  const [captureProgress, setCaptureProgress] = useState(0);
+  const [capturing, setCapturing] = useState(false);
+  const [captureMessage, setCaptureMessage] = useState("");
+  const [sampleCounts, setSampleCounts] = useState<Record<string, number>>({});
 
   const clearCanvas = useCallback(() => {
     const canvas = canvasRef.current;
@@ -86,6 +96,7 @@ export default function CameraCanvas() {
 
   const drawTrackedHands = useCallback(
     (result: HandLandmarkerResult) => {
+      latestResultRef.current = result;
       const canvas = canvasRef.current;
       const video = videoRef.current;
       if (!canvas || !video) return;
@@ -333,6 +344,161 @@ export default function CameraCanvas() {
     await startCamera(nextFacingMode);
   }, [facingMode, startCamera]);
 
+  const refreshSampleCounts = useCallback(async () => {
+    try {
+      const response = await fetch("/api/samples/save");
+      if (!response.ok) return;
+      const data = (await response.json()) as {
+        counts: Record<string, number>;
+      };
+      setSampleCounts(data.counts);
+    } catch {
+      setSampleCounts({});
+    }
+  }, []);
+
+  const createSampleFolder = useCallback(async () => {
+    const trimmedLabel = labelInput.trim();
+    if (!trimmedLabel) {
+      setCaptureMessage("Enter text or a character first.");
+      return;
+    }
+
+    setCaptureMessage("");
+    try {
+      const response = await fetch("/api/samples/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "create_folder",
+          folderName: trimmedLabel,
+        }),
+      });
+      const data = (await response.json()) as {
+        folderName?: string;
+        folderPath?: string;
+        error?: string;
+      };
+      if (!response.ok) {
+        setCaptureMessage(data.error ?? "Could not create the folder.");
+        return;
+      }
+      setActiveFolder(data.folderName ?? trimmedLabel);
+      setCaptureMessage(
+        `Ready to capture samples for "${data.folderName}".`,
+      );
+      await refreshSampleCounts();
+    } catch {
+      setCaptureMessage("Could not contact the sample storage server.");
+    }
+  }, [labelInput, refreshSampleCounts]);
+
+  const captureBurst = useCallback(async () => {
+    if (!activeFolder) {
+      setCaptureMessage("Create a sample folder first.");
+      return;
+    }
+    if (status !== "active" || trackerStatus !== "ready") {
+      setCaptureMessage("Start the camera and wait for hand tracking.");
+      return;
+    }
+    if (capturing) return;
+
+    setCapturing(true);
+    setCaptureProgress(0);
+    setCaptureMessage("");
+
+    let savedCount = 0;
+    for (let index = 1; index <= captureCount; index += 1) {
+      const video = videoRef.current;
+      const result = latestResultRef.current;
+      if (!video || !result || result.landmarks.length === 0) {
+        await new Promise((resolve) =>
+          window.setTimeout(resolve, captureInterval),
+        );
+        continue;
+      }
+
+      const width = video.videoWidth || 1280;
+      const height = video.videoHeight || 720;
+      const snapshot = document.createElement("canvas");
+      snapshot.width = width;
+      snapshot.height = height;
+      const snapshotContext = snapshot.getContext("2d");
+      if (!snapshotContext) break;
+
+      if (facingModeRef.current === "user") {
+        snapshotContext.translate(width, 0);
+        snapshotContext.scale(-1, 1);
+      }
+      snapshotContext.drawImage(video, 0, 0, width, height);
+      const imageBase64 = snapshot.toDataURL("image/jpeg", 0.88);
+
+      const handednessByHand = result.handedness.map(
+        (categories) => categories[0]?.categoryName ?? "Unknown",
+      );
+      const landmarksByHand = result.landmarks.map((landmarks) =>
+        landmarks.map((landmark) => [
+          facingModeRef.current === "user" ? 1 - landmark.x : landmark.x,
+          landmark.y,
+          landmark.z,
+        ]),
+      );
+      const normalized = normalizeHandsForDataset(
+        landmarksByHand,
+        handednessByHand,
+      );
+
+      try {
+        const response = await fetch("/api/samples/save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "save_sample",
+            folderName: activeFolder,
+            index,
+            imageBase64,
+            landmarks126: normalized.landmarks126,
+          }),
+        });
+        if (response.ok) {
+          savedCount += 1;
+        }
+      } catch {
+        // Continue the burst even if one write fails.
+      }
+
+      setCaptureProgress(savedCount);
+      if (index < captureCount) {
+        await new Promise((resolve) =>
+          window.setTimeout(resolve, captureInterval),
+        );
+      }
+    }
+
+    setCapturing(false);
+    setCaptureProgress(savedCount);
+    setCaptureMessage(
+      `Captured ${savedCount} of ${captureCount} samples in "${activeFolder}".`,
+    );
+    await refreshSampleCounts();
+  }, [
+    activeFolder,
+    captureCount,
+    captureInterval,
+    capturing,
+    refreshSampleCounts,
+    status,
+    trackerStatus,
+  ]);
+
+  useEffect(() => {
+    const timeoutId = window.setTimeout(() => {
+      void refreshSampleCounts();
+    }, 0);
+    return () => window.clearTimeout(timeoutId);
+  }, [refreshSampleCounts]);
+
   useEffect(() => {
     return () => {
       requestIdRef.current += 1;
@@ -479,6 +645,111 @@ export default function CameraCanvas() {
           ))}
         </div>
       )}
+
+      <div className="mt-4 rounded-3xl border border-cyan-400/15 bg-white/[0.04] p-4 sm:p-5">
+        <div className="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-[0.22em] text-cyan-300">
+              Dataset Samples
+            </p>
+            <h2 className="mt-1 text-xl font-bold text-white">
+              Create Folder and Capture
+            </h2>
+          </div>
+          {activeFolder && (
+            <p className="text-sm text-slate-300">
+              Active: <span className="font-semibold text-emerald-300">{activeFolder}</span>
+            </p>
+          )}
+        </div>
+
+        <div className="mt-4 grid gap-3 sm:grid-cols-[1fr_140px_150px]">
+          <label className="block">
+            <span className="mb-2 block text-sm text-slate-300">
+              Text or character
+            </span>
+            <input
+              value={labelInput}
+              onChange={(event) => setLabelInput(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") void createSampleFolder();
+              }}
+              maxLength={32}
+              placeholder="Example: A or Hello"
+              className="h-12 w-full rounded-xl border border-white/15 bg-slate-950 px-4 text-white outline-none placeholder:text-slate-600 focus:border-cyan-400"
+            />
+          </label>
+
+          <label className="block">
+            <span className="mb-2 block text-sm text-slate-300">Burst size</span>
+            <select
+              value={captureCount}
+              onChange={(event) => setCaptureCount(Number(event.target.value))}
+              className="h-12 w-full rounded-xl border border-white/15 bg-slate-950 px-3 text-white outline-none focus:border-cyan-400"
+            >
+              <option value={10}>10 shots</option>
+              <option value={25}>25 shots</option>
+              <option value={50}>50 shots</option>
+              <option value={100}>100 shots</option>
+            </select>
+          </label>
+
+          <label className="block">
+            <span className="mb-2 block text-sm text-slate-300">Interval</span>
+            <select
+              value={captureInterval}
+              onChange={(event) =>
+                setCaptureInterval(Number(event.target.value))
+              }
+              className="h-12 w-full rounded-xl border border-white/15 bg-slate-950 px-3 text-white outline-none focus:border-cyan-400"
+            >
+              <option value={80}>80 ms</option>
+              <option value={120}>120 ms</option>
+              <option value={200}>200 ms</option>
+              <option value={500}>500 ms</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <button
+            type="button"
+            onClick={() => void createSampleFolder()}
+            className="h-12 rounded-xl border border-cyan-400/30 bg-cyan-400/10 font-semibold text-cyan-200 transition hover:bg-cyan-400/20"
+          >
+            Create / Open Folder
+          </button>
+          <button
+            type="button"
+            onClick={() => void captureBurst()}
+            disabled={capturing}
+            className="h-12 rounded-xl bg-emerald-400 font-semibold text-slate-950 transition hover:bg-emerald-300 disabled:cursor-wait disabled:opacity-60"
+          >
+            {capturing
+              ? `Capturing ${captureProgress}/${captureCount}...`
+              : "Capture Multi-Shot"}
+          </button>
+        </div>
+
+        {captureMessage && (
+          <p
+            className="mt-3 rounded-xl border border-white/10 bg-slate-950/70 px-4 py-3 text-sm text-slate-200"
+            role="status"
+          >
+            {captureMessage}
+          </p>
+        )}
+
+        {activeFolder && (
+          <p className="mt-3 text-sm text-slate-400">
+            Saved in this folder:{" "}
+            <span className="font-semibold text-white">
+              {sampleCounts[activeFolder] ?? 0}
+            </span>{" "}
+            images
+          </p>
+        )}
+      </div>
 
       {(errorMessage || trackerError) && (
         <div
