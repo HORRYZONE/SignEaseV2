@@ -9,6 +9,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { normalizeHandsForDataset } from "@/lib/sampleStorage";
 import { LandmarkClassifier, type DatasetFrame } from "@/lib/classifier";
+import { detectMotionLetter, type MotionPoint } from "@/lib/motion";
 
 type CameraStatus = "idle" | "requesting" | "active" | "error";
 type TrackerStatus = "loading" | "ready" | "error";
@@ -56,6 +57,15 @@ export default function CameraCanvas() {
   const latestResultRef = useRef<HandLandmarkerResult | null>(null);
   const classifierRef = useRef<LandmarkClassifier | null>(null);
   const predictionCooldownRef = useRef(0);
+  const motionSamplesRef = useRef<MotionPoint[]>([]);
+  const lastMotionSampleRef = useRef(0);
+  const lastMotionDetectionRef = useRef(0);
+  const stableCandidateRef = useRef<{
+    label: string;
+    startedAt: number;
+    emitted: boolean;
+  } | null>(null);
+  const noHandSinceRef = useRef(0);
 
   const [status, setStatus] = useState<CameraStatus>("idle");
   const [trackerStatus, setTrackerStatus] =
@@ -80,6 +90,9 @@ export default function CameraCanvas() {
     "idle" | "training" | "ready" | "error"
   >("idle");
   const [trainingMessage, setTrainingMessage] = useState("");
+  const [spelledOutput, setSpelledOutput] = useState("");
+  const [pendingLetter, setPendingLetter] = useState("");
+  const [stableProgress, setStableProgress] = useState(0);
 
   const clearCanvas = useCallback(() => {
     const canvas = canvasRef.current;
@@ -221,8 +234,71 @@ export default function CameraCanvas() {
           drawTrackedHands(result);
 
           const nowForPrediction = performance.now();
+          if (result.landmarks.length === 0) {
+            motionSamplesRef.current = [];
+            if (nowForPrediction - noHandSinceRef.current > 250) {
+              stableCandidateRef.current = null;
+              setPendingLetter("");
+              setStableProgress(0);
+            }
+            if (noHandSinceRef.current === 0) {
+              noHandSinceRef.current = nowForPrediction;
+            }
+          } else {
+            noHandSinceRef.current = 0;
+            const firstHand = result.landmarks[0];
+            const xs = firstHand.map((landmark) => landmark.x);
+            const ys = firstHand.map((landmark) => landmark.y);
+            const handScale = Math.max(
+              Math.max(...xs) - Math.min(...xs),
+              Math.max(...ys) - Math.min(...ys),
+              1e-4,
+            );
+            const wrist = firstHand[0];
+            const indexTip = firstHand[8];
+            const pinkyTip = firstHand[20];
+            const mirror = facingModeRef.current === "user";
+            const handedness =
+              result.handedness[0]?.[0]?.categoryName ?? "Unknown";
+            if (nowForPrediction - lastMotionSampleRef.current >= 60) {
+              motionSamplesRef.current.push({
+                time: nowForPrediction,
+                handedness,
+                indexX:
+                  ((mirror ? 1 - indexTip.x : indexTip.x) -
+                    (mirror ? 1 - wrist.x : wrist.x)) /
+                  handScale,
+                indexY: (indexTip.y - wrist.y) / handScale,
+                pinkyX:
+                  ((mirror ? 1 - pinkyTip.x : pinkyTip.x) -
+                    (mirror ? 1 - wrist.x : wrist.x)) /
+                  handScale,
+                pinkyY: (pinkyTip.y - wrist.y) / handScale,
+              });
+              lastMotionSampleRef.current = nowForPrediction;
+              motionSamplesRef.current = motionSamplesRef.current.filter(
+                (point) => nowForPrediction - point.time <= 1600,
+              );
+            }
+
+            const motionLetter = detectMotionLetter(motionSamplesRef.current);
+            if (
+              motionLetter &&
+              nowForPrediction - lastMotionDetectionRef.current > 1600
+            ) {
+              lastMotionDetectionRef.current = nowForPrediction;
+              motionSamplesRef.current = [];
+              stableCandidateRef.current = null;
+              setPendingLetter(`${motionLetter} motion`);
+              setStableProgress(1);
+              setPrediction({ label: motionLetter, confidence: 1 });
+              setSpelledOutput((current) => current + motionLetter);
+            }
+          }
+
           if (
             classifierRef.current?.isReady &&
+            nowForPrediction - lastMotionDetectionRef.current > 1600 &&
             nowForPrediction - predictionCooldownRef.current >= 150
           ) {
             predictionCooldownRef.current = nowForPrediction;
@@ -244,6 +320,37 @@ export default function CameraCanvas() {
               classifierRef.current.predict(normalized.landmarks126);
             if (livePrediction) {
               setPrediction(livePrediction);
+              const label = livePrediction.label.toUpperCase();
+              const isStaticLetter = /^[A-Z]$/.test(label);
+              if (
+                isStaticLetter &&
+                label !== "J" &&
+                label !== "Z" &&
+                livePrediction.confidence >= 0.85
+              ) {
+                if (stableCandidateRef.current?.label !== label) {
+                  stableCandidateRef.current = {
+                    label,
+                    startedAt: nowForPrediction,
+                    emitted: false,
+                  };
+                }
+                const candidate = stableCandidateRef.current;
+                const progress = Math.min(
+                  1,
+                  (nowForPrediction - candidate.startedAt) / 3000,
+                );
+                setPendingLetter(label);
+                setStableProgress(progress);
+                if (progress >= 1 && !candidate.emitted) {
+                  candidate.emitted = true;
+                  setSpelledOutput((current) => current + label);
+                }
+              } else {
+                stableCandidateRef.current = null;
+                setPendingLetter("");
+                setStableProgress(0);
+              }
             }
           }
 
@@ -772,6 +879,82 @@ export default function CameraCanvas() {
           ))}
         </div>
       )}
+
+      <section
+        aria-label="Spelling output"
+        className="mt-4 rounded-3xl border border-emerald-400/20 bg-emerald-400/[0.05] p-4 sm:p-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-[0.22em] text-emerald-300">
+              Spelling Output
+            </p>
+            <p className="mt-1 text-sm text-slate-400">
+              Static signs confirm after 3 seconds. J and Z are detected from
+              their movement.
+            </p>
+          </div>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => setSpelledOutput((current) => `${current} `)}
+              className="rounded-lg border border-white/15 px-3 py-2 text-sm text-white transition hover:bg-white/10"
+              aria-label="Add space"
+            >
+              Space
+            </button>
+            <button
+              type="button"
+              onClick={() => setSpelledOutput((current) => current.slice(0, -1))}
+              className="rounded-lg border border-white/15 px-3 py-2 text-sm text-white transition hover:bg-white/10"
+              aria-label="Delete last character"
+            >
+              Backspace
+            </button>
+            <button
+              type="button"
+              onClick={() => setSpelledOutput("")}
+              className="rounded-lg border border-red-400/20 px-3 py-2 text-sm text-red-200 transition hover:bg-red-400/10"
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+
+        <div
+          aria-live="polite"
+          className="mt-4 min-h-20 break-all rounded-2xl border border-white/10 bg-slate-950/80 px-4 py-4 text-2xl font-semibold tracking-widest text-white sm:text-3xl"
+        >
+          {spelledOutput || (
+            <span className="text-base font-normal tracking-normal text-slate-600">
+              Confirmed letters will appear here...
+            </span>
+          )}
+        </div>
+
+        {pendingLetter && (
+          <div className="mt-3">
+            <div className="mb-1 flex justify-between text-sm text-slate-300">
+              <span>
+                {pendingLetter === "J motion" || pendingLetter === "Z motion"
+                  ? `Recognized ${pendingLetter}`
+                  : `Checking ${pendingLetter}`}
+              </span>
+              <span>
+                {pendingLetter.endsWith("motion")
+                  ? "gesture"
+                  : `${Math.round(stableProgress * 3)} / 3 sec`}
+              </span>
+            </div>
+            <div className="h-2 overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full rounded-full bg-emerald-400 transition-[width] duration-150"
+                style={{ width: `${stableProgress * 100}%` }}
+              />
+            </div>
+          </div>
+        )}
+      </section>
 
       <div className="mt-4 rounded-3xl border border-cyan-400/15 bg-white/[0.04] p-4 sm:p-5">
         <div className="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">

@@ -963,6 +963,45 @@ For the best results:
 - Vary hand angle, distance, and tilt.
 - Keep similar signs in separate folders.
 - Use at least two different labels before training.
+
+---
+
+# Part 17: Stable Letter Output and Motion Letters
+
+The live prediction is now connected to a spelling output.
+
+## Static letters need to stay consistent
+
+For regular stationary handshapes:
+
+1. The model must predict a single letter from `A` to `Z`.
+2. Its confidence must be at least `85%`.
+3. The same letter must stay above that confidence for 3 seconds.
+4. The letter is added to the spelling output once.
+
+If the prediction changes or confidence drops, the 3-second timer starts over.
+Holding the same handshape does not repeatedly add the same letter. Move your
+hand out of view or show another sign before trying to add that same letter
+again.
+
+Use the **Space**, **Backspace**, and **Clear** controls to edit the output.
+
+## J and Z use movement
+
+The ASL letters `J` and `Z` are motion signs. A still image cannot fully
+represent them, so the app watches fingertip paths instead:
+
+- `J`: tracks the pinky tip moving mostly down, followed by a sideways hook.
+- `Z`: tracks the index fingertip moving across, reversing direction diagonally,
+  then moving across again.
+
+When a matching motion is detected, the letter is added as a completed gesture.
+It does not use the 3-second stationary hold rule because the defining part of
+the sign is the movement itself.
+
+These are initial motion heuristics and may need tuning for camera angle,
+hand orientation, and signing style. Test them with clear, deliberate gestures
+inside the camera frame.
 ```
 
 ---
