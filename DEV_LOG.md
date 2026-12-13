@@ -569,7 +569,7 @@ Not implemented yet:
 
 # Recommended next development step
 
-The next planned implementation step is to add MediaPipe hand landmark detection.
+MediaPipe hand landmark detection is now implemented. The next planned implementation step is to add sign normalization and the alphabetical classifier.
 
 The implementation order from the software design document is:
 
@@ -584,3 +584,167 @@ The implementation order from the software design document is:
 9. Caption and speech controls
 10. Multi-snap interface
 11. Optional polish API and main workspace
+
+---
+
+# Part 14: Add live MediaPipe hand tracking
+
+After the camera preview worked, we added MediaPipe HandLandmarker.
+
+MediaPipe detects 21 points on each hand and also reports whether the detected hand is left or right.
+
+## Download the hand model
+
+We downloaded MediaPipe's official hand landmarker model into:
+
+```text
+public/models/hand_landmarker.task
+```
+
+The model file is the trained hand detector and landmark model.
+
+## Copy the MediaPipe WASM runtime
+
+MediaPipe also needs browser WebAssembly files.
+
+We copied these files into:
+
+```text
+public/mediapipe/
+```
+
+The files include:
+
+- `vision_wasm_internal.js`
+- `vision_wasm_internal.wasm`
+- `vision_wasm_module_internal.js`
+- `vision_wasm_module_internal.wasm`
+
+Keeping them in `public/` lets Next.js serve them from the local project instead of relying on a CDN.
+
+## Initialize the tracker
+
+The tracker setup is in:
+
+```text
+src/components/CameraCanvas.tsx
+```
+
+After camera permission is granted, the app loads the MediaPipe runtime:
+
+```typescript
+const vision = await FilesetResolver.forVisionTasks("/mediapipe");
+```
+
+It then creates a video-mode hand landmarker:
+
+```typescript
+const landmarker = await HandLandmarker.createFromOptions(vision, {
+  baseOptions: {
+    modelAssetPath: "/models/hand_landmarker.task",
+    delegate: "GPU",
+  },
+  runningMode: "VIDEO",
+  numHands: 2,
+});
+```
+
+If GPU initialization fails, the app automatically retries with the CPU:
+
+```typescript
+delegate: "CPU"
+```
+
+This improves compatibility with older devices and browsers.
+
+## Run detection every frame
+
+The app uses `requestAnimationFrame` to process video frames.
+
+```typescript
+const result = landmarker.detectForVideo(video, performance.now());
+```
+
+The result includes:
+
+- 21 normalized landmarks for each detected hand
+- Left or right handedness
+- A confidence score for handedness
+
+## Draw the hand skeleton
+
+The app draws MediaPipe's 21-point skeleton on an HTML canvas.
+
+For each hand:
+
+1. Draw a line for every entry in `HandLandmarker.HAND_CONNECTIONS`.
+2. Draw a small point for every landmark.
+3. Make the wrist a larger white point.
+4. Show the detected hand label and confidence above the wrist.
+
+The live debug display also shows:
+
+- Hands detected
+- Tracking FPS
+- Tracker status
+- Landmark count
+- Handedness confidence
+
+## Mirror handling
+
+The front-facing camera is mirrored horizontally for a natural selfie view.
+
+Because the camera is mirrored using CSS, the landmark coordinates are horizontally flipped before they are drawn:
+
+```typescript
+const mirroredX =
+  facingMode === "user" ? 1 - landmark.x : landmark.x;
+```
+
+The rear camera is not mirrored.
+
+## Test live tracking
+
+1. Run `npm.cmd run dev`.
+2. Open `http://localhost:3000`.
+3. Click **Enable Camera**.
+4. Approve camera permission.
+5. Wait for **TRACKING LIVE**.
+6. Put one hand in the camera view.
+7. Confirm that 21 green landmark points and cyan or purple hand connections appear.
+8. Add a second hand to test the two-hand limit.
+
+The app should show detected hand labels and confidence values in the debug cards below the camera.
+
+## Hand tracking troubleshooting
+
+### The model never becomes ready
+
+Check that these local URLs return successfully:
+
+```text
+http://localhost:3000/models/hand_landmarker.task
+http://localhost:3000/mediapipe/vision_wasm_internal.wasm
+```
+
+Both should return `HTTP 200`.
+
+### Tracking is slow
+
+Try:
+
+- Closing unused browser tabs
+- Closing camera apps using the webcam
+- Lowering system GPU load
+- Using the CPU fallback automatically provided by the app
+
+### No hand appears
+
+Try:
+
+- Better room lighting
+- Keeping the whole hand in frame
+- Moving the hand farther away if it is too large
+- Keeping the palm and fingers visible
+
+---
